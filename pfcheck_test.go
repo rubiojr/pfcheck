@@ -2,8 +2,13 @@ package pfcheck
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -107,10 +112,78 @@ func TestParseEntitiesUnescapedBackslashAndNewline(t *testing.T) {
 }
 
 func TestModelURL(t *testing.T) {
-	want := "https://huggingface.co/LocalAI-io/privacy-filter-multilingual-GGUF/resolve/main/privacy-filter-multilingual-f16.gguf"
+	want := "https://huggingface.co/LocalAI-io/privacy-filter-multilingual-GGUF/resolve/97a8fa7afd35eee8578594cbb6d4c8662faaba06/privacy-filter-multilingual-q8.gguf"
 	if got := ModelURL(); got != want {
 		t.Errorf("ModelURL() = %q, want %q", got, want)
 	}
+}
+
+func TestModelSpecPinning(t *testing.T) {
+	tests := []struct {
+		name    string
+		spec    ModelSpec
+		wantRev string
+		wantSHA string
+	}{
+		{"default model is pinned", ModelSpec{Repo: ModelRepo, File: ModelFile}, ModelRevision, ModelSHA256},
+		{"other file in default repo", ModelSpec{Repo: ModelRepo, File: "privacy-filter-multilingual-f16.gguf"}, "main", ""},
+		{"custom repo", ModelSpec{Repo: "acme/custom-GGUF", File: ModelFile}, "main", ""},
+		{"explicit revision wins", ModelSpec{Repo: ModelRepo, File: ModelFile, Revision: "abc123"}, "abc123", ""},
+		{"explicit checksum kept", ModelSpec{Repo: "acme/custom-GGUF", File: "x.gguf", SHA256: "ff"}, "main", "ff"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := tt.spec.resolved()
+			if r.Revision != tt.wantRev || r.SHA256 != tt.wantSHA {
+				t.Errorf("resolved() = rev %q sha %q, want rev %q sha %q", r.Revision, r.SHA256, tt.wantRev, tt.wantSHA)
+			}
+			wantURL := "https://huggingface.co/" + tt.spec.Repo + "/resolve/" + tt.wantRev + "/" + tt.spec.File
+			if got := tt.spec.URL(); got != wantURL {
+				t.Errorf("URL() = %q, want %q", got, wantURL)
+			}
+		})
+	}
+}
+
+func TestDownloadModelChecksum(t *testing.T) {
+	body := []byte("not really a gguf model")
+	sum := sha256.Sum256(body)
+	good := hex.EncodeToString(sum[:])
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	t.Run("mismatch leaves nothing behind", func(t *testing.T) {
+		dir := t.TempDir()
+		dest := filepath.Join(dir, "model.gguf")
+		err := downloadModel(context.Background(), srv.URL, dest, strings.Repeat("0", 64), nil)
+		if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+			t.Fatalf("downloadModel() error = %v, want checksum mismatch", err)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 0 {
+			t.Errorf("expected empty dir after mismatch, found %d entries", len(entries))
+		}
+	})
+
+	t.Run("match is installed", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "model.gguf")
+		if err := downloadModel(context.Background(), srv.URL, dest, good, nil); err != nil {
+			t.Fatalf("downloadModel: %v", err)
+		}
+		got, err := os.ReadFile(dest)
+		if err != nil || string(got) != string(body) {
+			t.Errorf("dest content = %q, %v; want %q", got, err, body)
+		}
+	})
+
+	t.Run("no checksum skips verification", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "model.gguf")
+		if err := downloadModel(context.Background(), srv.URL, dest, "", nil); err != nil {
+			t.Fatalf("downloadModel: %v", err)
+		}
+	})
 }
 
 func TestDefaultModelSpec(t *testing.T) {

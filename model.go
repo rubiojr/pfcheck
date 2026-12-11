@@ -2,6 +2,8 @@ package pfcheck
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,21 +15,53 @@ import (
 const (
 	// ModelRepo is the default HuggingFace repository hosting the GGUF model.
 	ModelRepo = "LocalAI-io/privacy-filter-multilingual-GGUF"
-	// ModelFile is the default GGUF filename within ModelRepo.
-	ModelFile = "privacy-filter-multilingual-f16.gguf"
-	// modelMinSize is a sanity lower bound (~1.3 GiB) used to detect a
-	// truncated or partial download. The default model is ~2.6 GiB.
+	// ModelFile is the default GGUF filename within ModelRepo. The q8 build
+	// (MoE expert weights in Q8_0, everything else f16) produces the same
+	// detections as the f16 build at about 2.3x the speed and 60% of the size.
+	ModelFile = "privacy-filter-multilingual-q8.gguf"
+	// ModelRevision is the ModelRepo commit the default model is downloaded
+	// from, so an upstream change cannot silently swap the model.
+	ModelRevision = "97a8fa7afd35eee8578594cbb6d4c8662faaba06"
+	// ModelSHA256 is the expected SHA-256 of ModelFile at ModelRevision.
+	ModelSHA256 = "968135172ba8202374b4c3bd7d353e100c8fc574035da793fa4d13ca441319b7"
+	// modelMinSize is a sanity lower bound (~1.3 GB) used to detect a
+	// truncated or partial download. The default model is ~1.64 GB.
 	modelMinSize = 1_300_000_000
 )
 
 // ModelSpec identifies a GGUF model to download: a HuggingFace repository and
 // the GGUF filename within it. The model must use the openai-privacy-filter
 // architecture for pfcheck/pf-cli to load it.
+//
+// When Repo and File name the default model (ModelRepo/ModelFile) and Revision
+// is empty, the download is pinned to ModelRevision and verified against
+// ModelSHA256. Any other model is fetched from Revision, or "main" when empty,
+// and verified only if SHA256 is set.
 type ModelSpec struct {
 	// Repo is the HuggingFace repo, e.g. "LocalAI-io/privacy-filter-multilingual-GGUF".
 	Repo string
 	// File is the GGUF filename within Repo.
 	File string
+	// Revision is the repo commit, branch or tag to download from.
+	Revision string
+	// SHA256 is the expected hex SHA-256 of the downloaded file. Empty skips
+	// verification.
+	SHA256 string
+}
+
+// resolved fills in the pinned revision and checksum for the default model and
+// defaults Revision to "main" for everything else.
+func (s ModelSpec) resolved() ModelSpec {
+	if s.Revision == "" && s.Repo == ModelRepo && s.File == ModelFile {
+		s.Revision = ModelRevision
+		if s.SHA256 == "" {
+			s.SHA256 = ModelSHA256
+		}
+	}
+	if s.Revision == "" {
+		s.Revision = "main"
+	}
+	return s
 }
 
 // DefaultModelSpec returns the default model, applying the PFCHECK_MODEL_REPO
@@ -45,7 +79,8 @@ func DefaultModelSpec() ModelSpec {
 
 // URL is the direct download URL for the model.
 func (s ModelSpec) URL() string {
-	return fmt.Sprintf("https://huggingface.co/%s/resolve/main/%s", s.Repo, s.File)
+	r := s.resolved()
+	return fmt.Sprintf("https://huggingface.co/%s/resolve/%s/%s", r.Repo, r.Revision, r.File)
 }
 
 // CachePath returns the path where this model is stored in the pfcheck cache.
@@ -95,7 +130,9 @@ func EnsureModel(ctx context.Context, dest string, progress ProgressFunc) (strin
 // EnsureModelSpec returns the path to a usable copy of spec, downloading it on
 // first use. When dest is empty, the destination is taken from PFCHECK_MODEL or
 // else spec.CachePath(). If a valid model already exists at the destination it
-// is returned without re-downloading. progress may be nil.
+// is returned without re-downloading. A fresh download is checked against the
+// spec's SHA-256 (see ModelSpec) before it is moved into place. progress may be
+// nil.
 func EnsureModelSpec(ctx context.Context, spec ModelSpec, dest string, progress ProgressFunc) (string, error) {
 	if dest == "" {
 		// Allow overriding via env for both library and CLI callers.
@@ -114,7 +151,8 @@ func EnsureModelSpec(ctx context.Context, spec ModelSpec, dest string, progress 
 		return dest, nil
 	}
 
-	if err := downloadModel(ctx, spec.URL(), dest, progress); err != nil {
+	r := spec.resolved()
+	if err := downloadModel(ctx, r.URL(), dest, r.SHA256, progress); err != nil {
 		return "", err
 	}
 	if err := validateModel(dest); err != nil {
@@ -138,7 +176,9 @@ func validateModel(path string) error {
 	return nil
 }
 
-func downloadModel(ctx context.Context, url, dest string, progress ProgressFunc) error {
+// downloadModel fetches url into dest via a temp file. When wantSHA256 is set,
+// the download is rejected (and dest left untouched) unless it matches.
+func downloadModel(ctx context.Context, url, dest, wantSHA256 string, progress ProgressFunc) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return fmt.Errorf("creating cache dir: %w", err)
 	}
@@ -174,12 +214,18 @@ func downloadModel(ctx context.Context, url, dest string, progress ProgressFunc)
 		reader = &progressReader{r: resp.Body, total: resp.ContentLength, fn: progress}
 	}
 
-	if _, err := io.Copy(tmp, reader); err != nil {
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), reader); err != nil {
 		tmp.Close()
 		return fmt.Errorf("writing model: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing model file: %w", err)
+	}
+	if wantSHA256 != "" {
+		if got := hex.EncodeToString(h.Sum(nil)); got != wantSHA256 {
+			return fmt.Errorf("downloaded model checksum mismatch: got sha256 %s, want %s", got, wantSHA256)
+		}
 	}
 
 	if err := os.Rename(tmpName, dest); err != nil {

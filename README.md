@@ -122,11 +122,28 @@ well-known extensionless build files (`Makefile`, `Dockerfile`, …).
 
 ### Choosing a model
 
-By default pfcheck uses the multilingual GGUF
+By default pfcheck uses `privacy-filter-multilingual-q8.gguf` (~1.64 GB) from
+the multilingual GGUF repo
 [`LocalAI-io/privacy-filter-multilingual-GGUF`](https://huggingface.co/LocalAI-io/privacy-filter-multilingual-GGUF).
+The download is pinned to commit `97a8fa7a` and verified against its SHA-256, so
+an upstream change can't silently swap the model. The q8 build gives the same
+detections as the f16 build in the same repo at about 2.3x the speed.
+
 Any GGUF using the `openai-privacy-filter` architecture works — point pfcheck at
 a different one with `--model-repo`/`--model-file` (or the matching env vars).
-Each model is cached under its own filename, so several can coexist.
+Those are downloaded from the repo's `main` branch without checksum
+verification. Each model is cached under its own filename, so several can
+coexist.
+
+To keep using the f16 build that earlier pfcheck versions defaulted to:
+
+```sh
+export PFCHECK_MODEL_FILE=privacy-filter-multilingual-f16.gguf
+```
+
+> Upgrading from a version that defaulted to f16: the first run downloads the
+> q8 model. The old `privacy-filter-multilingual-f16.gguf` (~2.8 GB) is no
+> longer used and can be deleted from the cache directory.
 
 ```sh
 # Use an alternative compatible GGUF.
@@ -218,7 +235,7 @@ GGUF model:
 1. `--model` / `$PFCHECK_MODEL` (explicit path)
 2. `<cache>/<model-file>` where the file is set by `--model-repo`/`--model-file`
    (or `$PFCHECK_MODEL_REPO`/`$PFCHECK_MODEL_FILE`), auto-downloaded if missing.
-   Defaults to `privacy-filter-multilingual-f16.gguf`.
+   Defaults to `privacy-filter-multilingual-q8.gguf`, pinned and checksummed.
 
 The cache directory is `$PFCHECK_CACHE_DIR`, or `<user-cache-dir>/pfcheck`.
 
